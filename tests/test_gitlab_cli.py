@@ -13,9 +13,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 @pytest.fixture(autouse=True)
 def _clear_env(monkeypatch):
-    """Ensure hermetic tests: strip GitLab env vars unless a test sets them explicitly."""
     monkeypatch.delenv("GITLAB_URL", raising=False)
     monkeypatch.delenv("GITLAB_API_KEY", raising=False)
+    monkeypatch.delenv("GITLAB_TIMEOUT", raising=False)
+    monkeypatch.delenv("GITLAB_RETRIES", raising=False)
+    monkeypatch.delenv("GITLAB_RETRY_DELAY", raising=False)
 
 
 # -------------------------------------------------------------------
@@ -324,6 +326,8 @@ class TestFlags:
         assert f["limit"] == 20 and f["page"] == 1 and f["format"] == "table"
         assert f["desc"] is False and f["saved"] == [] and f["body"] is None
         assert f["state"] is None
+        assert f["project"] is None and f["summary"] is None
+        assert f["description"] is None and f["assignee"] is None
 
     def test_parse_flags_body(self):
         from gitlab_cli.flags import parse_flags
@@ -344,6 +348,17 @@ class TestFlags:
         from gitlab_cli.flags import parse_flags
         r, f = parse_flags(["--list-filters"])
         assert f["list_filters"] is True
+
+    def test_parse_flags_create(self):
+        from gitlab_cli.flags import parse_flags
+        r, f = parse_flags([
+            "--project", "younes/nats-test", "--summary", "Fix bug",
+            "--description", "Some desc", "--assignee", "jane.doe",
+        ])
+        assert f["project"] == "younes/nats-test"
+        assert f["summary"] == "Fix bug"
+        assert f["description"] == "Some desc"
+        assert f["assignee"] == "jane.doe"
 
     def test_has_help_flag(self):
         from gitlab_cli.flags import has_help_flag
@@ -595,17 +610,47 @@ class TestCommands:
         with pytest.raises(SystemExit):
             cmd_issue_add_comment(cfg, "321", "1", "")
 
-    def test_cmd_issue_update_description(self, monkeypatch, capsys):
-        from gitlab_cli.commands import cmd_issue_update_description
+    def test_cmd_create_issue(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_create_issue
 
-        mock_put = MagicMock(return_value={})
-        monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
+        mock_post = MagicMock(return_value={"iid": 42, "web_url": "https://git.x/ns/proj/-/issues/42"})
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_post", mock_post)
 
         cfg = {"url": "https://git.x", "token": "t"}
-        cmd_issue_update_description(cfg, "321", "1", "New desc")
-        mock_put.assert_called_once()
+        cmd_create_issue(cfg, "younes/nats-test", "My new issue")
+        payload = mock_post.call_args[0][2]
+        assert payload["title"] == "My new issue"
         captured = capsys.readouterr()
-        assert "Description updated" in captured.out
+        assert "#42" in captured.out
+
+    def test_cmd_create_issue_full_options(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_create_issue
+
+        mock_post = MagicMock(return_value={"iid": 43, "web_url": "https://git.x/ns/proj/-/issues/43"})
+        mock_get = MagicMock(return_value=[{"id": 11, "username": "jane.doe"}])
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_post", mock_post)
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_get", mock_get)
+
+        cfg = {"url": "https://git.x", "token": "t"}
+        cmd_create_issue(
+            cfg, "younes/nats-test", "Bug summary",
+            description="Some description", assignee="jane.doe",
+        )
+        payload = mock_post.call_args[0][2]
+        assert payload["title"] == "Bug summary"
+        assert payload["description"] == "Some description"
+        assert payload["assignee_ids"] == [11]
+
+    def test_cmd_create_issue_json(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_create_issue
+
+        mock_post = MagicMock(return_value={"iid": 44, "web_url": "https://git.x/ns/proj/-/issues/44"})
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_post", mock_post)
+
+        cfg = {"url": "https://git.x", "token": "t"}
+        cmd_create_issue(cfg, "younes/nats-test", "Summary", fmt="json")
+        captured = capsys.readouterr()
+        assert '"iid": 44' in captured.out
 
     def test_cmd_issue_update_state_close(self, monkeypatch, capsys):
         from gitlab_cli.commands import cmd_issue_update_state
@@ -626,8 +671,42 @@ class TestCommands:
         with pytest.raises(SystemExit):
             cmd_issue_update_state(cfg, "321", "1", "bogus")
 
-    def test_cmd_issue_assign(self, monkeypatch, capsys):
-        from gitlab_cli.commands import cmd_issue_assign
+    def test_cmd_issue_update(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update
+
+        mock_put = MagicMock(return_value={})
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
+
+        cfg = {"url": "https://git.x", "token": "t"}
+        cmd_issue_update(cfg, "321", "1", summary="New title", description="New desc")
+        payload = mock_put.call_args[0][2]
+        assert payload["title"] == "New title"
+        assert payload["description"] == "New desc"
+        captured = capsys.readouterr()
+        assert "Updated" in captured.out
+
+    def test_cmd_issue_update_single_field(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update
+
+        mock_put = MagicMock(return_value={})
+        monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
+
+        cfg = {"url": "https://git.x", "token": "t"}
+        cmd_issue_update(cfg, "321", "1", summary="Only title")
+        payload = mock_put.call_args[0][2]
+        assert payload == {"title": "Only title"}
+
+    def test_cmd_issue_update_no_fields_exits(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update
+
+        cfg = {"url": "https://git.x", "token": "t"}
+        with pytest.raises(SystemExit):
+            cmd_issue_update(cfg, "321", "1")
+        captured = capsys.readouterr()
+        assert "nothing to update" in captured.err
+
+    def test_cmd_issue_update_assign(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update
 
         mock_get = MagicMock(return_value=[{"id": 11, "username": "younes"}])
         mock_put = MagicMock(return_value={})
@@ -635,32 +714,30 @@ class TestCommands:
         monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
 
         cfg = {"url": "https://git.x", "token": "t"}
-        cmd_issue_assign(cfg, "321", "1", "younes")
-        mock_put.assert_called_once()
-        captured = capsys.readouterr()
-        assert "assigned to younes" in captured.out
+        cmd_issue_update(cfg, "321", "1", assignee="younes")
+        payload = mock_put.call_args[0][2]
+        assert payload["assignee_ids"] == [11]
 
-    def test_cmd_issue_assign_unassign(self, monkeypatch, capsys):
-        from gitlab_cli.commands import cmd_issue_assign
+    def test_cmd_issue_update_unassign(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update
 
         mock_put = MagicMock(return_value={})
         monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
 
         cfg = {"url": "https://git.x", "token": "t"}
-        cmd_issue_assign(cfg, "321", "1", "")
-        mock_put.assert_called_once()
-        captured = capsys.readouterr()
-        assert "Unassigned" in captured.out
+        cmd_issue_update(cfg, "321", "1", assignee="")
+        payload = mock_put.call_args[0][2]
+        assert payload == {"assignee_ids": []}
 
-    def test_cmd_issue_assign_user_not_found(self, monkeypatch):
-        from gitlab_cli.commands import cmd_issue_assign
+    def test_cmd_issue_update_assign_user_not_found(self, monkeypatch):
+        from gitlab_cli.commands import cmd_issue_update
 
         mock_get = MagicMock(return_value=[])
         monkeypatch.setattr("gitlab_cli.commands.gitlab_get", mock_get)
 
         cfg = {"url": "https://git.x", "token": "t"}
         with pytest.raises(SystemExit):
-            cmd_issue_assign(cfg, "321", "1", "ghost")
+            cmd_issue_update(cfg, "321", "1", assignee="ghost")
 
     def test_cmd_issue_update_comment(self, monkeypatch, capsys):
         from gitlab_cli.commands import cmd_issue_update_comment
@@ -669,7 +746,7 @@ class TestCommands:
         monkeypatch.setattr("gitlab_cli.commands.gitlab_put", mock_put)
 
         cfg = {"url": "https://git.x", "token": "t"}
-        cmd_issue_update_comment(cfg, "321", "1", "999", "Updated body")
+        cmd_issue_update_comment(cfg, "321", "1", "999", "Updated body", yes=True)
         mock_put.assert_called_once()
         captured = capsys.readouterr()
         assert "updated" in captured.out
@@ -688,7 +765,7 @@ class TestCommands:
         monkeypatch.setattr("gitlab_cli.commands.gitlab_delete", mock_delete)
 
         cfg = {"url": "https://git.x", "token": "t"}
-        cmd_issue_delete(cfg, "321", "1")
+        cmd_issue_delete(cfg, "321", "1", yes=True)
         mock_delete.assert_called_once()
         captured = capsys.readouterr()
         assert "deleted" in captured.out
@@ -736,9 +813,10 @@ class TestHelpTexts:
     def test_help_contains_new_commands(self):
         from gitlab_cli.help_texts import HELP
         main = HELP["main"]
+        assert "create" in main
+        assert "update" in main
         assert "close" in main
         assert "reopen" in main
-        assert "assign" in main
         assert "delete" in main
 
     def test_print_help(self, capsys):
@@ -754,6 +832,8 @@ class TestHelpTexts:
 
 
 class TestCompletion:
+    """Completion script generators."""
+
     def test_bash_completion(self, capsys):
         from gitlab_cli.completion import cmd_completion
         cmd_completion("bash")
@@ -772,11 +852,80 @@ class TestCompletion:
         cmd_completion("fish")
         captured = capsys.readouterr()
         assert "complete -c" in captured.out
+        # scoping bug regression: issue sub-flags must key off token 5, not top-level
+        assert "__fish_gitlab_cli_using_issue_sub" in captured.out
+        assert "using_command comments" not in captured.out
 
     def test_unknown_shell_exits(self):
         from gitlab_cli.completion import cmd_completion
         with pytest.raises(SystemExit):
             cmd_completion("tcsh")
+
+    def test_eval_lines(self):
+        from gitlab_cli.completion import eval_line
+        assert eval_line("bash") == 'eval "$(gitlab-cli completion bash)"'
+        assert eval_line("zsh") == 'eval "$(gitlab-cli completion zsh)"'
+        assert eval_line("fish") == "gitlab-cli completion fish | source"
+
+    def test_install_snippet_markers(self):
+        from gitlab_cli.completion import install_snippet, START_MARKER, END_MARKER
+        for shell in ("bash", "zsh", "fish"):
+            snippet = install_snippet(shell)
+            assert snippet.startswith(START_MARKER)
+            assert snippet.rstrip("\n").endswith(END_MARKER)
+            assert "gitlab-cli completion" in snippet
+        assert "compinit" in install_snippet("zsh")
+        assert "compinit" not in install_snippet("bash")
+
+    def test_install_completion_idempotent(self, tmp_path):
+        from gitlab_cli.completion import install_completion
+        rc = tmp_path / "bashrc"
+        rc.write_text("export FOO=1\n")
+        rc_path, changed = install_completion("bash", rc)
+        assert changed
+        text = rc.read_text()
+        assert "export FOO=1" in text
+        assert 'eval "$(gitlab-cli completion bash)"' in text
+        # stale block replaced, not duplicated
+        assert text.count(">>> gitlab-cli completions >>>") == 1
+        # .bak keeps the original
+        bak = tmp_path / "bashrc.bak"
+        assert bak.read_text() == "export FOO=1\n"
+        # second run: byte-identical no-op
+        before = rc.read_bytes()
+        rc_path2, changed2 = install_completion("bash", rc)
+        assert not changed2
+        assert rc_path2 == rc_path
+        assert rc.read_bytes() == before
+
+    def test_install_completion_replaces_stale_block(self, tmp_path):
+        from gitlab_cli.completion import install_completion, START_MARKER, END_MARKER
+        rc = tmp_path / "zshrc"
+        rc.write_text(f"# old\ncd ~/old-dir\n{START_MARKER}\neval \"$(stale-tool)\"\n{END_MARKER}\nkeep-me\n")
+        _, changed = install_completion("zsh", rc)
+        assert changed
+        text = rc.read_text()
+        assert "keep-me" in text
+        assert "stale-tool" not in text
+        assert text.count(START_MARKER) == 1
+        assert "compinit" in text
+
+    def test_install_completion_unsupported_shell(self, tmp_path):
+        from gitlab_cli.completion import install_completion
+        with pytest.raises(ValueError):
+            install_completion("tcsh", tmp_path / "rc")
+
+    def test_detect_shell(self, monkeypatch):
+        from gitlab_cli.completion import detect_shell
+        monkeypatch.setenv("SHELL", "/bin/bash")
+        assert detect_shell() == "bash"
+        monkeypatch.setenv("SHELL", "/usr/bin/fish")
+        assert detect_shell() == "fish"
+        monkeypatch.setenv("SHELL", "/bin/tcsh")
+        assert detect_shell() is None
+        monkeypatch.setenv("SHELL", "")
+        assert detect_shell() is None
+
 
 
 # -------------------------------------------------------------------
@@ -864,21 +1013,36 @@ class TestCLIDispatch:
         main()
         mock_cmd.assert_called_once()
 
-    def test_main_issue_update_description(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "update-description", "--body", "New desc"])
+    def test_main_create(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "create", "--project", "321", "--summary", "New issue"])
         mock_cmd = MagicMock()
-        monkeypatch.setattr("gitlab_cli.cli.cmd_issue_update_description", mock_cmd)
+        monkeypatch.setattr("gitlab_cli.cli.cmd_create_issue", mock_cmd)
         from gitlab_cli.cli import main
         main()
         mock_cmd.assert_called_once()
 
-    def test_main_issue_update_description_no_body(self, monkeypatch, capsys):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "update-description"])
+    def test_main_create_missing_args(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "create", "--summary", "No project"])
         from gitlab_cli.cli import main
         with pytest.raises(SystemExit):
             main()
         captured = capsys.readouterr()
-        assert "required" in captured.err
+        assert "Usage" in captured.err
+
+    def test_main_issue_update(self, monkeypatch):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "update", "--summary", "New title"])
+        mock_cmd = MagicMock()
+        monkeypatch.setattr("gitlab_cli.cli.cmd_issue_update", mock_cmd)
+        from gitlab_cli.cli import main
+        main()
+        mock_cmd.assert_called_once()
+
+    def test_main_issue_update_help(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "update", "-h"])
+        from gitlab_cli.cli import main
+        main()
+        captured = capsys.readouterr()
+        assert "update" in captured.out
 
     def test_main_issue_close(self, monkeypatch):
         monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "close"])
@@ -896,16 +1060,8 @@ class TestCLIDispatch:
         main()
         mock_cmd.assert_called_once()
 
-    def test_main_issue_assign(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "assign", "younes"])
-        mock_cmd = MagicMock()
-        monkeypatch.setattr("gitlab_cli.cli.cmd_issue_assign", mock_cmd)
-        from gitlab_cli.cli import main
-        main()
-        mock_cmd.assert_called_once()
-
     def test_main_issue_edit_comment(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "edit-comment", "54321", "--body", "Updated"])
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "edit-comment", "54321", "--body", "Updated", "--yes"])
         mock_cmd = MagicMock()
         monkeypatch.setattr("gitlab_cli.cli.cmd_issue_update_comment", mock_cmd)
         from gitlab_cli.cli import main
@@ -913,7 +1069,7 @@ class TestCLIDispatch:
         mock_cmd.assert_called_once()
 
     def test_main_issue_delete(self, monkeypatch):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "delete"])
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "delete", "--yes"])
         mock_cmd = MagicMock()
         monkeypatch.setattr("gitlab_cli.cli.cmd_issue_delete", mock_cmd)
         from gitlab_cli.cli import main
@@ -973,6 +1129,108 @@ class TestCLIDispatch:
         main()
         captured = capsys.readouterr()
         assert "gitlab-cli" in captured.out
+
+    def test_main_version(self, monkeypatch, capsys, tmp_path):
+        config_dir = tmp_path / "gitlab-cli-ver"
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_DIR", str(config_dir))
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_PATH", str(config_dir / "config.json"))
+        monkeypatch.setattr("gitlab_cli.config.KEY_PATH", str(config_dir / "secret.key"))
+        monkeypatch.setattr("gitlab_cli.config._OLD_CONFIG_PATH", str(tmp_path / ".gitlab-cli.json"))
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "--version"])
+        from gitlab_cli.cli import main
+        from gitlab_cli import __version__
+        main()
+        captured = capsys.readouterr()
+        assert "gitlab-cli" in captured.out
+        assert __version__ in captured.out
+
+    def test_completion_install_dispatch(self, monkeypatch, capsys, tmp_path):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "completion", "install", "bash", "--rcfile", str(tmp_path / "rc"), "--yes"])
+        from gitlab_cli.cli import main
+        main()
+        captured = capsys.readouterr()
+        assert "installed" in captured.err
+        assert 'eval "$(gitlab-cli completion bash)"' in (tmp_path / "rc").read_text()
+
+    def test_completion_install_already_installed(self, monkeypatch, capsys, tmp_path):
+        from gitlab_cli.completion import install_completion
+        rc = tmp_path / "rc"
+        install_completion("fish", rc)
+        monkeypatch.setattr("sys.stdin", io.StringIO())  # non-tty: no prompt
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "completion", "install", "fish", "--rcfile", str(rc)])
+        from gitlab_cli.cli import main
+        main()
+        assert "already installed" in capsys.readouterr().err
+
+    def test_completion_install_no_shell_detected(self, monkeypatch, capsys):
+        monkeypatch.setenv("SHELL", "")
+        monkeypatch.setattr("sys.stdin", io.StringIO())
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "completion", "install"])
+        from gitlab_cli.cli import main
+        with pytest.raises(SystemExit):
+            main()
+        assert "cannot detect shell" in capsys.readouterr().err
+
+    def test_completion_install_help(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "completion", "install", "--help"])
+        from gitlab_cli.cli import main
+        main()
+        assert "Usage" in capsys.readouterr().out
+
+    def test_issue_delete_requires_yes(self, monkeypatch, capsys):
+        """Real cmd_issue_delete: without --yes nothing is deleted and it exits."""
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "delete"])
+        from gitlab_cli.cli import main
+        with patch("gitlab_cli.commands.gitlab_delete") as mock_api:
+            with pytest.raises(SystemExit):
+                main()
+        captured = capsys.readouterr()
+        assert "--yes" in captured.err
+        mock_api.assert_not_called()
+
+    def test_issue_delete_dry_run(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_delete
+        with patch("gitlab_cli.commands.gitlab_delete") as mock_api:
+            cmd_issue_delete({"url": "https://git.x.com", "token": "t"}, "321", "3", dry_run=True)
+        captured = capsys.readouterr()
+        assert "DRY-RUN" in captured.out
+        mock_api.assert_not_called()
+
+    def test_issue_delete_yes_calls_api(self):
+        from gitlab_cli.commands import cmd_issue_delete
+        with patch("gitlab_cli.commands.gitlab_delete") as mock_api:
+            cmd_issue_delete({"url": "https://git.x.com", "token": "t"}, "321", "3", yes=True)
+        mock_api.assert_called_once()
+
+    def test_issue_edit_comment_requires_yes(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update_comment
+        with patch("gitlab_cli.commands.gitlab_put") as mock_api:
+            with pytest.raises(SystemExit):
+                cmd_issue_update_comment({"url": "https://git.x.com", "token": "t"}, "321", "3", "5", "New body")
+        captured = capsys.readouterr()
+        assert "--yes" in captured.err
+        mock_api.assert_not_called()
+
+    def test_issue_edit_comment_dry_run(self, monkeypatch, capsys):
+        from gitlab_cli.commands import cmd_issue_update_comment
+        with patch("gitlab_cli.commands.gitlab_put") as mock_api:
+            cmd_issue_update_comment({"url": "https://git.x.com", "token": "t"}, "321", "3", "5", "New body", dry_run=True)
+        captured = capsys.readouterr()
+        assert "DRY-RUN" in captured.out
+        mock_api.assert_not_called()
+
+    def test_network_flags_reach_cfg(self, monkeypatch):
+        """--timeout/--retries/--retry-delay on argv must land in the cfg handed to commands."""
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "projects", "--timeout", "7", "--retries", "5", "--retry-delay", "0.25"])
+        captured_cfg = {}
+        def fake_projects(cfg, **kw):
+            captured_cfg.update(cfg)
+        monkeypatch.setattr("gitlab_cli.cli.cmd_projects", fake_projects)
+        from gitlab_cli.cli import main
+        main()
+        assert captured_cfg["timeout"] == 7.0
+        assert captured_cfg["retries"] == 5
+        assert captured_cfg["retry_delay"] == 0.25
 
 
 # -------------------------------------------------------------------
@@ -1074,13 +1332,13 @@ class TestCLIDispatchEdgeCases:
         captured = capsys.readouterr()
         assert "issue" in captured.out.lower()
 
-    def test_main_issue_assign_no_user(self, monkeypatch, capsys):
-        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "assign"])
+    def test_main_issue_update_no_flags_exits(self, monkeypatch, capsys):
+        monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "update"])
         from gitlab_cli.cli import main
         with pytest.raises(SystemExit):
             main()
         captured = capsys.readouterr()
-        assert "Usage" in captured.err
+        assert "nothing to update" in captured.err
 
     def test_main_issue_edit_comment_no_id(self, monkeypatch, capsys):
         monkeypatch.setattr("sys.argv", ["gitlab-cli", "issue", "321", "3", "edit-comment"])
@@ -1226,3 +1484,188 @@ class TestHTTPRequest:
         with patch("urllib.request.urlopen", side_effect=FakeURLError()):
             with pytest.raises(SystemExit):
                 http_mod._request(cfg, "GET", "projects")
+
+    def test_request_url_error_retries_then_succeeds(self):
+        """Connection errors are retried with exponential backoff, then succeed."""
+        import urllib.error
+        import gitlab_cli.http as http_mod
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readable(self):
+                return True
+
+            def read(self):
+                return b'{"ok": true}'
+
+        ok = FakeResp()
+        cfg = {"url": "https://git.x", "token": "t", "retries": 2, "retry_delay": 0.5}
+        with patch("gitlab_cli.http.time.sleep") as mock_sleep:
+            with patch("urllib.request.urlopen", side_effect=[urllib.error.URLError("refused"), ok]):
+                result = http_mod._request(cfg, "GET", "projects")
+        assert result == {"ok": True}
+        mock_sleep.assert_called_once_with(0.5)  # delay * 2**0
+
+    def test_request_exponential_backoff_delays(self):
+        import urllib.error
+        import gitlab_cli.http as http_mod
+
+        cfg = {"url": "https://git.x", "token": "t", "retries": 3, "retry_delay": 1.0}
+        err = urllib.error.URLError("down")
+        with patch("gitlab_cli.http.time.sleep") as mock_sleep:
+            with patch("urllib.request.urlopen", side_effect=err):
+                with pytest.raises(SystemExit):
+                    http_mod._request(cfg, "GET", "projects")
+        assert [c.args[0] for c in mock_sleep.call_args_list] == [1.0, 2.0, 4.0]
+
+    def test_request_retries_5xx_not_4xx(self):
+        import urllib.error
+        import gitlab_cli.http as http_mod
+
+        def http_error(code):
+            return urllib.error.HTTPError("url", code, "err", {}, io.BytesIO(b'{"message": "boom"}'))
+
+        ok = MagicMock(status=200, readable=lambda: True, read=lambda: b'{"ok": true}', __enter__=lambda s: s, __exit__=lambda s, *a: False)
+        cfg = {"url": "https://git.x", "token": "t", "retries": 2, "retry_delay": 0.1}
+        # 500 retried: two failures then success — 3 calls, sleeps happened
+        with patch("gitlab_cli.http.time.sleep"):
+            with patch("urllib.request.urlopen", side_effect=[http_error(500), http_error(500), ok]):
+                assert http_mod._request(cfg, "GET", "x") == {"ok": True}
+        # 404 not retried: first failure exits immediately
+        with patch("gitlab_cli.http.time.sleep") as mock_sleep:
+            with patch("urllib.request.urlopen", side_effect=http_error(404)):
+                with pytest.raises(SystemExit):
+                    http_mod._request(cfg, "GET", "x")
+        mock_sleep.assert_not_called()
+
+    def test_request_timeout_and_retries_from_cfg(self):
+        """cfg timeout/retries/retry_delay flow into urlopen and the retry loop."""
+        import gitlab_cli.http as http_mod
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readable(self):
+                return True
+
+            def read(self):
+                return b"{}"
+
+        cfg = {"url": "https://git.x", "token": "t", "timeout": 7, "retries": 0}
+        with patch("gitlab_cli.http.time.sleep") as mock_sleep:
+            with patch("urllib.request.urlopen", return_value=FakeResp()) as mock_open:
+                http_mod._request(cfg, "GET", "projects")
+        assert mock_open.call_args.kwargs["timeout"] == 7
+        mock_sleep.assert_not_called()  # retries=0 → single attempt, no sleeps
+
+    def test_request_timeout_error_is_retried(self):
+        """A socket timeout (TimeoutError) counts as transient and is retried."""
+        import gitlab_cli.http as http_mod
+
+        class FakeResp:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def readable(self):
+                return True
+
+            def read(self):
+                return b"{}"
+
+        cfg = {"url": "https://git.x", "token": "t", "retries": 1, "retry_delay": 0.1}
+        with patch("gitlab_cli.http.time.sleep") as mock_sleep:
+            with patch("urllib.request.urlopen", side_effect=[TimeoutError("timed out"), FakeResp()]):
+                assert http_mod._request(cfg, "GET", "projects") == {}
+        mock_sleep.assert_called_once_with(0.1)
+
+
+class TestNetworkOverrides:
+    """CLI flag merging for --timeout/--retries/--retry-delay."""
+
+    def test_network_overrides_empty(self):
+        from gitlab_cli.flags import network_overrides
+        assert network_overrides(["projects"]) == {"timeout": None, "retries": None, "retry_delay": None}
+
+    def test_network_overrides_values(self):
+        from gitlab_cli.flags import network_overrides
+        got = network_overrides(["--timeout", "12", "search", "--retries", "4", "--retry-delay", "0.5"])
+        assert got == {"timeout": 12.0, "retries": 4, "retry_delay": 0.5}
+
+    def test_network_overrides_invalid_value_exits(self, capsys):
+        from gitlab_cli.flags import network_overrides
+        with pytest.raises(SystemExit):
+            network_overrides(["--timeout", "abc"])
+        assert "invalid value" in capsys.readouterr().err
+
+    def test_apply_network_overrides_merges_only_set(self):
+        from gitlab_cli.flags import apply_network_overrides
+        cfg = {"url": "https://x", "retries": 2}
+        merged = apply_network_overrides(cfg, {"timeout": 5, "retries": None, "retry_delay": None})
+        assert merged == {"url": "https://x", "retries": 2, "timeout": 5}
+        assert cfg == {"url": "https://x", "retries": 2}  # original untouched
+
+    def test_parse_flags_network_keys(self):
+        from gitlab_cli.flags import parse_flags
+        _, flags = parse_flags(["--timeout", "9", "--retries", "1", "--retry-delay", "2"])
+        assert flags["timeout"] == 9.0
+        assert flags["retries"] == 1
+        assert flags["retry_delay"] == 2.0
+        assert flags["yes"] is False
+        assert flags["dry_run"] is False
+
+    def test_parse_flags_yes_force_dry_run(self):
+        from gitlab_cli.flags import parse_flags
+        _, flags = parse_flags(["--force", "--dry-run"])
+        assert flags["yes"] is True
+        assert flags["dry_run"] is True
+
+
+class TestConfigNetworkEnv:
+    """GITLAB_TIMEOUT/GITLAB_RETRIES/GITLAB_RETRY_DELAY env overrides."""
+
+    def test_env_network_vars(self, monkeypatch, tmp_path):
+        from gitlab_cli.config import load_config
+
+        config_dir = tmp_path / "gitlab-cli-net"
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_DIR", str(config_dir))
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_PATH", str(config_dir / "config.json"))
+        monkeypatch.setattr("gitlab_cli.config.KEY_PATH", str(config_dir / "secret.key"))
+        monkeypatch.setattr("gitlab_cli.config._OLD_CONFIG_PATH", str(tmp_path / ".gitlab-cli.json"))
+        monkeypatch.setenv("GITLAB_TIMEOUT", "15")
+        monkeypatch.setenv("GITLAB_RETRIES", "0")
+        monkeypatch.setenv("GITLAB_RETRY_DELAY", "2.5")
+        cfg = load_config()
+        assert cfg["timeout"] == 15.0
+        assert cfg["retries"] == 0
+        assert cfg["retry_delay"] == 2.5
+
+    def test_env_network_vars_invalid_ignored(self, monkeypatch, tmp_path, capsys):
+        from gitlab_cli.config import load_config
+
+        config_dir = tmp_path / "gitlab-cli-netbad"
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_DIR", str(config_dir))
+        monkeypatch.setattr("gitlab_cli.config.CONFIG_PATH", str(config_dir / "config.json"))
+        monkeypatch.setattr("gitlab_cli.config.KEY_PATH", str(config_dir / "secret.key"))
+        monkeypatch.setattr("gitlab_cli.config._OLD_CONFIG_PATH", str(tmp_path / ".gitlab-cli.json"))
+        monkeypatch.setenv("GITLAB_TIMEOUT", "soon")
+        cfg = load_config()
+        assert cfg["timeout"] is None  # falls back to http defaults
+        assert "GITLAB_TIMEOUT" in capsys.readouterr().err

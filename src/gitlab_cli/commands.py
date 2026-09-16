@@ -213,18 +213,36 @@ def cmd_issue_add_comment(cfg, project, iid, body_text):
 
 
 # -------------------------------------------------------------------
-# Command: issue update-description
+# Command: create issue
 # -------------------------------------------------------------------
 
-def cmd_issue_update_description(cfg, project, iid, description):
-    """Update the description of an issue."""
-    result = gitlab_put(
-        cfg,
-        f"projects/{project_ref(project)}/issues/{iid}",
-        {"description": description},
-    )
-    print(f"\n\033[1mDescription updated for {project}#{iid}\033[0m")
-    return result
+def _resolve_assignee_ids(cfg, assignee):
+    """Resolve a username to a GitLab user id list. Empty string => unassigned ([])."""
+    if not assignee:
+        return []
+    users = gitlab_get(cfg, "users", {"username": assignee})
+    if not users:
+        print(f"Error: user '{assignee}' not found.", file=sys.stderr)
+        sys.exit(1)
+    return [users[0]["id"]]
+
+
+def cmd_create_issue(cfg, project, summary, description=None, assignee=None, fmt="table"):
+    """Create a new issue in a project. Returns the created issue dict."""
+    payload = {"title": summary}
+    if description is not None and description.strip():
+        payload["description"] = description
+    if assignee is not None and assignee.strip():
+        payload["assignee_ids"] = _resolve_assignee_ids(cfg, assignee)
+
+    data = gitlab_post(cfg, f"projects/{project_ref(project)}/issues", payload)
+    iid = data.get("iid", "?")
+    if fmt == "json":
+        print(json.dumps(data, indent=2))
+        return data
+    print(f"\n\033[1mCreated issue #{iid} in {project}\033[0m")
+    print(f"  {data.get('web_url', '')}")
+    return data
 
 
 # -------------------------------------------------------------------
@@ -246,37 +264,52 @@ def cmd_issue_update_state(cfg, project, iid, state):
 
 
 # -------------------------------------------------------------------
-# Command: issue assign
+# Command: issue update (general field update)
 # -------------------------------------------------------------------
 
-def cmd_issue_assign(cfg, project, iid, assignee):
-    """Assign an issue to a user id or username. Empty string unassigns."""
-    if assignee:
-        # Resolve username to user id
-        users = gitlab_get(cfg, "users", {"username": assignee})
-        if not users:
-            print(f"Error: user '{assignee}' not found.", file=sys.stderr)
-            sys.exit(1)
-        assignee_ids = [users[0]["id"]]
-    else:
-        assignee_ids = []
+def cmd_issue_update(cfg, project, iid, summary=None, description=None, assignee=None):
+    """Update editable fields of an issue (summary/description/assignee)."""
+    payload = {}
+    if summary is not None:
+        payload["title"] = summary
+    if description is not None:
+        payload["description"] = description
+    if assignee is not None:
+        payload["assignee_ids"] = _resolve_assignee_ids(cfg, assignee)
+
+    if not payload:
+        print("Error: nothing to update. Use --summary, --description, or --assignee.", file=sys.stderr)
+        sys.exit(1)
+
     result = gitlab_put(
         cfg,
         f"projects/{project_ref(project)}/issues/{iid}",
-        {"assignee_ids": assignee_ids},
+        payload,
     )
-    name_display = assignee or "Unassigned"
-    print(f"\n\033[1m{project}#{iid} assigned to {name_display}\033[0m")
+    changed = ", ".join(payload.keys())
+    print(f"\n\033[1mUpdated {project}#{iid}: {changed}\033[0m")
     return result
 
 # -------------------------------------------------------------------
 # Command: issue edit-comment
 # -------------------------------------------------------------------
 
-def cmd_issue_update_comment(cfg, project, iid, comment_id, body_text):
-    """Update/replace the body of an existing comment."""
+def cmd_issue_update_comment(cfg, project, iid, comment_id, body_text, yes=False, dry_run=False):
+    """Update/replace the body of an existing comment.
+
+    Destructive (overwrites the comment body): requires --yes to execute;
+    --dry-run previews the change without touching the API.
+    """
     if not body_text:
         print("Error: comment body is empty.", file=sys.stderr)
+        sys.exit(1)
+
+    if dry_run:
+        preview = body_text if len(body_text) <= 200 else body_text[:200] + "…"
+        print(f"DRY-RUN: would PUT {project}#{iid} comment #{comment_id} with body: {preview}")
+        return
+    if not yes:
+        print("Error: editing a comment overwrites its body — re-run with --yes to confirm, or --dry-run to preview.", file=sys.stderr)
         sys.exit(1)
 
     data = gitlab_put(
@@ -291,8 +324,18 @@ def cmd_issue_update_comment(cfg, project, iid, comment_id, body_text):
 # Command: issue delete
 # -------------------------------------------------------------------
 
-def cmd_issue_delete(cfg, project, iid):
-    """Delete an issue permanently."""
+def cmd_issue_delete(cfg, project, iid, yes=False, dry_run=False):
+    """Delete an issue permanently.
+
+    Destructive and irreversible: requires --yes to execute; --dry-run
+    previews the call without touching the API.
+    """
+    if dry_run:
+        print(f"DRY-RUN: would DELETE /api/v4/projects/{project_ref(project)}/issues/{iid} (issue {project}#{iid} removed permanently)")
+        return
+    if not yes:
+        print("Error: deleting an issue is permanent — re-run with --yes to confirm, or --dry-run to preview.", file=sys.stderr)
+        sys.exit(1)
     gitlab_delete(cfg, f"projects/{project_ref(project)}/issues/{iid}")
     print(f"\n\033[1mIssue {project}#{iid} deleted\033[0m")
 

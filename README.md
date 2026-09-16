@@ -8,11 +8,19 @@ REST API v4.
 
 - **projects** — list accessible projects
 - **search** — search issues across projects with saved filters or raw `key=value` params
-- **issue** — view issue detail, list/add/edit comments, update description, close/reopen,
-  assign, and delete issues
+- **create** — create a new issue
+- **issue** — view issue detail, list/add/edit comments, update fields, close/reopen,
+  and delete issues
 - **setup** — interactive credential configuration
-- **completion** — bash / zsh / fish shell completions
+- **completion** — bash / zsh / fish shell completions, plus `completion install`
+  to wire the eval line into your rc file (idempotent, keeps a `.bak` backup)
 - `--format json` for machine-readable output (AI-agent friendly)
+- `--version`
+- Destructive actions (`issue delete`, `issue edit-comment`) require `--yes`;
+  `--dry-run` previews the exact call without touching the API
+- Every network call honours `--timeout`, `--retries`, `--retry-delay`
+  (exponential backoff; also settable via `GITLAB_TIMEOUT`, `GITLAB_RETRIES`,
+  `GITLAB_RETRY_DELAY` env vars)
 
 ## Install
 
@@ -49,18 +57,24 @@ gitlab-cli search --saved my-issues --format json
 gitlab-cli search --list-filters
 gitlab-cli search 'search=payment' 'state=opened'
 
+gitlab-cli create --project younes/nats-test --summary "Fix login bug" --assignee younes
+
 gitlab-cli issue younes/nats-test 3
 gitlab-cli issue younes/nats-test 3 comments --limit 5 --desc
 gitlab-cli issue younes/nats-test 3 comment 12345
 gitlab-cli issue younes/nats-test 3 add-comment --body "Looking into this"
-gitlab-cli issue younes/nats-test 3 update-description --body "New description text"
+gitlab-cli issue younes/nats-test 3 update --summary "New title" --assignee younes
 gitlab-cli issue younes/nats-test 3 close
 gitlab-cli issue younes/nats-test 3 reopen
-gitlab-cli issue younes/nats-test 3 assign younes
-gitlab-cli issue younes/nats-test 3 edit-comment 12345 --body "Updated comment"
-gitlab-cli issue younes/nats-test 3 delete
+gitlab-cli issue younes/nats-test 3 edit-comment 12345 --body "Updated comment" --yes
+gitlab-cli issue younes/nats-test 3 delete --dry-run
+gitlab-cli issue younes/nats-test 3 delete --yes
 
+gitlab-cli --version
 gitlab-cli completion bash
+gitlab-cli completion install              # detect shell from $SHELL
+gitlab-cli completion install zsh --rcfile ~/.zshrc --yes
+
 ```
 
 `<PROJECT>` is a numeric project id or a `namespace/project` path (e.g. `younes/nats-test`).

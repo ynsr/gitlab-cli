@@ -2,9 +2,10 @@
 
 import sys
 
+from gitlab_cli import __version__
 from gitlab_cli.config import load_config
+from gitlab_cli.flags import parse_flags, has_help_flag, build_params, apply_network_overrides, network_overrides
 from gitlab_cli.help_texts import print_help
-from gitlab_cli.flags import parse_flags, has_help_flag, build_params
 from gitlab_cli.commands import (
     cmd_projects,
     cmd_search,
@@ -13,23 +14,26 @@ from gitlab_cli.commands import (
     cmd_issue_comment,
     cmd_issue_add_comment,
     cmd_setup,
-    cmd_issue_update_description,
     cmd_issue_update_state,
-    cmd_issue_assign,
+    cmd_issue_update,
     cmd_issue_update_comment,
     cmd_issue_delete,
+    cmd_create_issue,
 )
-from gitlab_cli.completion import cmd_completion
+from gitlab_cli.completion import cmd_completion, cmd_completion_install
 
 
 def print_usage_err():
     """Print short usage to stderr."""
     print("Usage: gitlab-cli <command> [args...] [-h]", file=sys.stderr)
-    print("Commands: projects, search, issue, setup, help, completion", file=sys.stderr)
+    print("Commands: projects, search, create, issue, setup, help, completion", file=sys.stderr)
 
 
 def _dispatch(cfg):
     """Run the requested command. Returns the command's value (may be None)."""
+    # --timeout/--retries/--retry-delay are global: merge them into cfg so
+    # every http call honours them regardless of which branch parses args.
+    cfg = apply_network_overrides(cfg, network_overrides(sys.argv[1:]))
     cmd = sys.argv[1]
     args = sys.argv[2:]
 
@@ -45,16 +49,19 @@ def _dispatch(cfg):
         return cmd_setup(cfg)
 
     if cmd == "completion":
-        if has_help_flag(args) or not args:
-            if not args:
-                print("Usage: gitlab-cli completion <shell>", file=sys.stderr)
-                print("Shells: bash, zsh, fish", file=sys.stderr)
-                print("  gitlab-cli completion bash   # print bash completion script", file=sys.stderr)
-                print("  gitlab-cli completion zsh    # print zsh completion script", file=sys.stderr)
-                print("  gitlab-cli completion fish   # print fish completion script", file=sys.stderr)
-                return
+        if not args:
+            print("Usage: gitlab-cli completion <shell|install>", file=sys.stderr)
+            print("Shells: bash, zsh, fish", file=sys.stderr)
+            print("  gitlab-cli completion bash   # print bash completion script", file=sys.stderr)
+            print("  gitlab-cli completion zsh    # print zsh completion script", file=sys.stderr)
+            print("  gitlab-cli completion fish   # print fish completion script", file=sys.stderr)
+            print('  gitlab-cli completion install  # eval line: eval "$(gitlab-cli completion bash)"', file=sys.stderr)
+            return
+        if args[0] in ("--help", "-h"):
             print_help("main")
             return
+        if args[0] == "install":
+            return cmd_completion_install(args[1:])
         return cmd_completion(args[0])
 
     # --- projects ---
@@ -91,6 +98,24 @@ def _dispatch(cfg):
             print_help("search")
             sys.exit(1)
         return cmd_search(cfg, params, flags["limit"], flags["page"], flags["format"])
+
+    # --- create ---
+    if cmd == "create":
+        if has_help_flag(args):
+            print_help("create")
+            return
+        rest, flags = parse_flags(args)
+        if not flags.get("project") or not flags.get("summary"):
+            print("Usage: gitlab-cli create --project <PROJECT> --summary \"<text>\" [--description <text>] [--assignee <user>] [--format json]", file=sys.stderr)
+            sys.exit(1)
+        return cmd_create_issue(
+            cfg,
+            flags["project"],
+            flags["summary"],
+            description=flags.get("description"),
+            assignee=flags.get("assignee"),
+            fmt=flags["format"],
+        )
 
     # --- issue ---
     if cmd == "issue":
@@ -148,16 +173,18 @@ def _dispatch(cfg):
             rest, flags = parse_flags(sub_args)
             return cmd_issue_add_comment(cfg, project, iid, flags["body"])
 
-        # issue <project> <iid> update-description
-        if sub == "update-description":
+        # issue <project> <iid> update
+        if sub == "update":
             if has_help_flag(sub_args):
-                print("Usage: gitlab-cli issue <project> <iid> update-description --body <text>", file=sys.stderr)
+                print("Usage: gitlab-cli issue <PROJECT> <IID> update [--summary <text>] [--description <text>] [--assignee <user>]", file=sys.stderr)
                 sys.exit(0)
             rest, flags = parse_flags(sub_args)
-            if not flags.get("body"):
-                print("Error: --body <text> is required.", file=sys.stderr)
-                sys.exit(1)
-            return cmd_issue_update_description(cfg, project, iid, flags["body"])
+            return cmd_issue_update(
+                cfg, project, iid,
+                summary=flags.get("summary"),
+                description=flags.get("description"),
+                assignee=flags.get("assignee"),
+            )
 
         # issue <project> <iid> close|reopen
         if sub in ("close", "reopen"):
@@ -166,35 +193,29 @@ def _dispatch(cfg):
                 return
             return cmd_issue_update_state(cfg, project, iid, sub)
 
-        # issue <project> <iid> assign <username>
-        if sub == "assign":
-            if not sub_args or has_help_flag(sub_args):
-                print("Usage: gitlab-cli issue <project> <iid> assign <username>", file=sys.stderr)
-                if not sub_args:
-                    sys.exit(1)
-                print_help("issue")
-                return
-            return cmd_issue_assign(cfg, project, iid, sub_args[0])
-
         # issue <project> <iid> edit-comment <id>
         if sub == "edit-comment":
             if not sub_args or has_help_flag(sub_args):
-                print("Usage: gitlab-cli issue <project> <iid> edit-comment <comment-id> --body <text>", file=sys.stderr)
+                print("Usage: gitlab-cli issue <project> <iid> edit-comment <comment-id> --body <text> [--yes] [--dry-run]", file=sys.stderr)
                 sys.exit(1) if not sub_args else print_help("issue")
                 return
             cmt_id = sub_args[0]
             rest, flags = parse_flags(sub_args[1:])
-            return cmd_issue_update_comment(cfg, project, iid, cmt_id, flags.get("body", ""))
+            return cmd_issue_update_comment(
+                cfg, project, iid, cmt_id, flags.get("body", ""),
+                yes=flags["yes"], dry_run=flags["dry_run"],
+            )
 
         # issue <project> <iid> delete
         if sub == "delete":
             if has_help_flag(sub_args):
                 print_help("issue")
                 return
-            return cmd_issue_delete(cfg, project, iid)
+            rest, flags = parse_flags(sub_args)
+            return cmd_issue_delete(cfg, project, iid, yes=flags["yes"], dry_run=flags["dry_run"])
 
         print(f"Unknown issue subcommand: {sub}", file=sys.stderr)
-        print("Subcommands: comments, comment <id>, add-comment, update-description, close, reopen, assign, edit-comment, delete", file=sys.stderr)
+        print("Subcommands: comments, comment <id>, add-comment, update, close, reopen, edit-comment, delete", file=sys.stderr)
         sys.exit(1)
 
     # --- unknown ---
@@ -205,6 +226,10 @@ def _dispatch(cfg):
 
 def main():
     """Main entry point — dispatches to sub-commands, always exits 0 on success."""
+    if len(sys.argv) > 1 and sys.argv[1] == "--version":
+        print(f"gitlab-cli {__version__}")
+        return
+
     cfg = load_config()
 
     # Config check — skip for setup and help
@@ -218,7 +243,7 @@ def main():
 
     if len(sys.argv) < 2:
         print("Usage: gitlab-cli <command> [args...] [-h]")
-        print("Commands: projects, search, issue, setup, help, completion")
+        print("Commands: projects, search, create, issue, setup, help, completion")
         return
 
     _dispatch(cfg)

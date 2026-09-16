@@ -68,8 +68,7 @@ def test_e2e_issue_lifecycle(capsys, e2e_issue):
         cmd_issue,
         cmd_issue_add_comment,
         cmd_issue_comments,
-        cmd_issue_update_description,
-        cmd_issue_assign,
+        cmd_issue_update,
         cmd_issue_update_state,
         cmd_issue_update_comment,
     )
@@ -92,15 +91,10 @@ def test_e2e_issue_lifecycle(capsys, e2e_issue):
     out = capsys.readouterr().out
     assert "e2e comment body" in out
 
-    # --- update description ---
-    cmd_issue_update_description(cfg, project, iid, "e2e updated description")
+    # --- update description + assign to current user ---
+    cmd_issue_update(cfg, project, iid, description="e2e updated description", assignee="younes")
     out = capsys.readouterr().out
-    assert "Description updated" in out
-
-    # --- assign to current user ---
-    cmd_issue_assign(cfg, project, iid, "younes")
-    out = capsys.readouterr().out
-    assert "assigned to younes" in out
+    assert "Updated" in out
 
     # --- close ---
     result = cmd_issue_update_state(cfg, project, iid, "close")
@@ -114,7 +108,7 @@ def test_e2e_issue_lifecycle(capsys, e2e_issue):
     from gitlab_cli.http import gitlab_get, project_ref
     notes = gitlab_get(cfg, f"projects/{project_ref(project)}/issues/{iid}/notes")
     our_note = next(n for n in notes if n.get("body") == "e2e comment body")
-    cmd_issue_update_comment(cfg, project, iid, str(our_note["id"]), "e2e edited comment")
+    cmd_issue_update_comment(cfg, project, iid, str(our_note["id"]), "e2e edited comment", yes=True)
     out = capsys.readouterr().out
     assert "updated" in out
 

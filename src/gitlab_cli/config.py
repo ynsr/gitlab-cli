@@ -9,6 +9,7 @@ server at ``https://git.jibit.cloud``.
 import json
 import os
 import secrets
+import sys
 
 from cryptography.fernet import Fernet
 
@@ -94,6 +95,30 @@ def _migrate_old_config():
                 pass
 
 
+def _env_int(name, default=None):
+    """Read an integer env var; unset/blank/invalid falls back to default."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return int(raw)
+    except ValueError:
+        print(f"WARN: ignoring invalid {name}={raw!r} (expected integer)", file=sys.stderr)
+        return default
+
+
+def _env_float(name, default=None):
+    """Read a float env var; unset/blank/invalid falls back to default."""
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    try:
+        return float(raw)
+    except ValueError:
+        print(f"WARN: ignoring invalid {name}={raw!r} (expected number)", file=sys.stderr)
+        return default
+
+
 def load_config():
     """Load config from env vars or config file. Env vars take priority.
 
@@ -119,6 +144,11 @@ def load_config():
         cfg["url"] = DEFAULT_URL
     if cfg.get("url"):
         cfg["url"] = cfg["url"].rstrip("/")
+
+    # Network behaviour overrides (env > defaults in http.py; CLI flags > env)
+    cfg["timeout"] = _env_float("GITLAB_TIMEOUT")
+    cfg["retries"] = _env_int("GITLAB_RETRIES")
+    cfg["retry_delay"] = _env_float("GITLAB_RETRY_DELAY")
     return cfg
 
 

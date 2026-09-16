@@ -9,18 +9,27 @@ HELP["main"] = """GITLAB-CLI HELP — AI-agent friendly
 COMMANDS:
   projects [search] [flags]    List accessible projects
   search <params|query> [flags]  Search issues across projects
+  create                      Create a new issue
   issue <PROJECT> <IID>        Show issue detail + latest comment
   issue <PROJECT> <IID> comments   Paginated comment list (truncated text)
   issue <PROJECT> <IID> comment <ID>  Full single comment detail
   issue <PROJECT> <IID> add-comment  Add a comment
-  issue <PROJECT> <IID> update-description  Update issue description (--body)
+  issue <PROJECT> <IID> update  Update summary/description/assignee
   issue <PROJECT> <IID> close|reopen  Change issue state
-  issue <PROJECT> <IID> assign <USER>  Assign/reassign issue
-  issue <PROJECT> <IID> edit-comment <ID>  Edit an existing comment body
-  issue <PROJECT> <IID> delete  Delete issue permanently
+  issue <PROJECT> <IID> edit-comment <ID> --body <text> [--yes]  Edit comment body (--yes to confirm, --dry-run to preview)
+  issue <PROJECT> <IID> delete [--yes]  Delete issue permanently (--yes to confirm, --dry-run to preview)
   setup                       Configure credentials
   completion <shell>          Print a shell completion script (bash, zsh, fish)
+  completion install [shell] [--rcfile FILE] [--yes]
+                              Install the eval line into your rc file (idempotent)
   help                        This help text
+
+GLOBAL FLAGS:
+  -h/--help                   Help (per command too)
+  --version                   Print version and exit
+  --timeout <S>               Request timeout in seconds (default 30; env GITLAB_TIMEOUT)
+  --retries <N>               Retry attempts on transient errors (default 2; env GITLAB_RETRIES)
+  --retry-delay <S>           Base retry delay, exponential backoff (default 1.0; env GITLAB_RETRY_DELAY)
 
 PROJECT ref: a numeric project id OR a namespace/project path (e.g. younes/nats-test).
 
@@ -30,15 +39,18 @@ EXAMPLES:
   gitlab-cli search --saved my-issues --format json
   gitlab-cli search --list-filters
   gitlab-cli search 'search=payment' 'state=opened'
+  gitlab-cli create --project younes/nats-test --summary "New issue"
   gitlab-cli issue younes/nats-test 3
   gitlab-cli issue younes/nats-test 3 comments --limit 5 --desc
   gitlab-cli issue younes/nats-test 3 comment 12345
   gitlab-cli issue younes/nats-test 3 add-comment --body "Looking into this"
-  gitlab-cli issue younes/nats-test 3 update-description --body "New description text"
+  gitlab-cli issue younes/nats-test 3 update --description "New body" --assignee younes
   gitlab-cli issue younes/nats-test 3 close
-  gitlab-cli issue younes/nats-test 3 assign younes
-  gitlab-cli issue younes/nats-test 3 edit-comment 12345 --body "Updated comment"
+  gitlab-cli issue younes/nats-test 3 edit-comment 12345 --body "Updated comment" --yes
+  gitlab-cli issue younes/nats-test 3 delete --yes
+  gitlab-cli issue younes/nats-test 3 delete --dry-run
   gitlab-cli completion bash
+  gitlab-cli completion install
 
 AI USAGE:
   issues = run("gitlab-cli search --saved my-issues --limit 5 --format json")
@@ -71,7 +83,6 @@ EXAMPLES:
   gitlab-cli search 'search=payment' 'state=opened'
   gitlab-cli search --list-filters
   gitlab-cli search --saved my-issues --limit 10 --format json
-  gitlab-cli search --saved all 'labels=bug'
 """
 
 HELP["issue"] = """gitlab-cli issue — show issue detail and work with issues
@@ -81,11 +92,10 @@ Usage:
   gitlab-cli issue <PROJECT> <IID> comments [flags]        List paginated comments (truncated)
   gitlab-cli issue <PROJECT> <IID> comment <ID>            Show full single comment
   gitlab-cli issue <PROJECT> <IID> add-comment [--body <text>]  Add a comment
-  gitlab-cli issue <PROJECT> <IID> update-description --body <text>  Update description
+  gitlab-cli issue <PROJECT> <IID> update [flags]          Update summary/description/assignee
   gitlab-cli issue <PROJECT> <IID> close|reopen            Change issue state
-  gitlab-cli issue <PROJECT> <IID> assign <username>       Assign/unassign issue
-  gitlab-cli issue <PROJECT> <IID> edit-comment <ID> --body <text>  Edit a comment
-  gitlab-cli issue <PROJECT> <IID> delete                  Delete issue permanently
+  gitlab-cli issue <PROJECT> <IID> edit-comment <ID> --body <text> [--yes]  Edit a comment (--yes to confirm, --dry-run to preview)
+  gitlab-cli issue <PROJECT> <IID> delete [--yes]  Delete issue permanently (--yes to confirm, --dry-run to preview)
 
 PROJECT ref: numeric project id or namespace/project path (e.g. younes/nats-test).
 
@@ -98,12 +108,50 @@ Flags for 'comments' subcommand:
 Flags for 'add-comment' subcommand:
   --body <text>       Comment body text (omit to read from stdin until Ctrl+D)
 
+Flags for 'update' subcommand:
+  --summary <text>    New title/summary
+  --description <text>  New description (plain text)
+  --assignee <user>   New assignee (by username; empty string to unassign)
+
+Flags for 'edit-comment' subcommand:
+  --body <text>       Replacement comment body (required)
+  --yes               Confirm the overwrite (required to execute)
+  --dry-run           Print what would be sent without touching the API
+
+Flags for 'delete' subcommand:
+  --yes               Confirm permanent deletion (required to execute)
+  --dry-run           Print the DELETE call without touching the API
+
 EXAMPLES:
   gitlab-cli issue 321 3                                        # detail + latest comment
   gitlab-cli issue younes/nats-test 3 comments --limit 10 --page 2 --desc
   gitlab-cli issue younes/nats-test 3 comment 54321
   gitlab-cli issue younes/nats-test 3 add-comment --body "Working on this"
+  gitlab-cli issue younes/nats-test 3 update --summary "New title" --assignee younes
+  gitlab-cli issue younes/nats-test 3 edit-comment 54321 --body "Rewritten" --dry-run
+  gitlab-cli issue younes/nats-test 3 edit-comment 54321 --body "Rewritten" --yes
+  gitlab-cli issue younes/nats-test 3 delete --dry-run
+  gitlab-cli issue younes/nats-test 3 delete --yes
   echo "Done" | gitlab-cli issue younes/nats-test 3 add-comment
+"""
+
+HELP["create"] = """gitlab-cli create — create a new issue
+
+Usage:
+  gitlab-cli create --project <PROJECT> --summary "<text>" [flags]
+
+Required:
+  --project <PROJECT>     Project ref: numeric id or namespace/project path (e.g. younes/nats-test)
+  --summary "<text>"      Issue title/summary
+
+Optional:
+  --description "<text>"  Issue description (plain text)
+  --assignee <user>       Assignee username (empty string to leave unassigned)
+  --format <fmt>          Output: table (default) or json
+
+EXAMPLES:
+  gitlab-cli create --project younes/nats-test --summary "Fix login bug" --assignee younes
+  gitlab-cli create --project younes/nats-test --summary "Write docs" --description "Add README" --format json
 """
 
 HELP["projects"] = """gitlab-cli projects — list accessible GitLab projects
